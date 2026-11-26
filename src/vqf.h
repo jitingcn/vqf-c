@@ -11,6 +11,18 @@
 #define VQF_MIXED_PRECISION
 /* VQF_NO_MOTION_BIAS_ESTIMATION is currently unsupported by this fork. */
 
+/* The bounded-oscillation rest feature also enables the early-rest innovation guard. */
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+#ifndef VQF_OSCILLATION_DWELL_S
+#error "VQF_BOUNDED_OSCILLATION_REST requires VQF_OSCILLATION_DWELL_S"
+#elif VQF_OSCILLATION_DWELL_S <= 0
+#error "VQF_OSCILLATION_DWELL_S must be a positive integer"
+#endif
+#ifdef VQF_NO_MOTION_BIAS_ESTIMATION
+#error "VQF_BOUNDED_OSCILLATION_REST requires motion bias estimation support"
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -488,6 +500,16 @@ typedef struct vqf_state_s {
      */
     vqf_real_t motionBiasEstLastBiasLp[2];
 #endif
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    /* Per-instance sustained-reversal history and early-rest observation age.
+     * Both filters run independently of the ordinary rest filters. */
+    vqf_double_t profileGyrState[6], profileAccState[6];
+    vqf_real_t profileGyr[3], profileAcc[3], profileAngle[3];
+    vqf_real_t profileAge, profileSinceFlip, riskAge;
+    uint16_t profileFlips[3];
+    int8_t profileSign[3];
+    bool profileActive, riskActive;
+#endif
 } vqf_state_t;
 
 /**
@@ -581,6 +603,11 @@ typedef struct vqf_coeffs_s
      * @brief Denominator coefficients of the low-pass filter for the current magnetic norm and dip.
      */
     vqf_double_t magNormDipLpA[2];
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    /* Bounded-oscillation filter coefficients, derived from the sampling periods. */
+    vqf_double_t profileGyrB[3], profileGyrA[2], profileAccB[3], profileAccA[2];
+    vqf_real_t profileBiasW;
+#endif
 } vqf_coeffs_t;
 
 #ifdef VQF_OUTPUT_OBSERVER

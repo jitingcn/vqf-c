@@ -47,6 +47,30 @@ static inline vqf_real_t vqf_atan2(vqf_real_t y, vqf_real_t x) {
 #endif
 #define M_PIf       3.14159265358979323846f
 
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+/* Bounded-oscillation detection and rest-observation tuning. */
+#define VQF_OSCILLATION_FILTER_TAU_S              12.0f
+#define VQF_OSCILLATION_GYR_THRESHOLD_DPS         3.2949740886688232f
+#define VQF_OSCILLATION_REST_BIAS_SIGMA_DPS       0.015572766773402691f
+#define VQF_OSCILLATION_RATE_CAP_DPS              7.4f
+#define VQF_OSCILLATION_FLIP_TIMEOUT_S            150.0f
+#define VQF_OSCILLATION_REVERSAL_THRESHOLD_DPS    0.16148428618907928f
+#define VQF_OSCILLATION_MIN_FLIPS                 4
+#define VQF_OSCILLATION_MAX_ANGLE_DEG             9.2f
+
+/* Early-rest innovation variance-floor guard. */
+#define VQF_EARLY_REST_INNOVATION_THRESHOLD_DPS   1.0f
+#define VQF_EARLY_REST_GUARD_DURATION_S           2.0f
+#define VQF_EARLY_REST_GUARD_TAU_S                3.0f
+#if defined(VQF_SINGLE_PRECISION) || defined(VQF_MIXED_PRECISION)
+#define VQF_FABS fabsf
+#define VQF_FMAX fmaxf
+#else
+#define VQF_FABS fabs
+#define VQF_FMAX fmax
+#endif
+#endif
+
 static inline void vqf_sin_cos(vqf_real_t angle, vqf_real_t *s, vqf_real_t *c)
 {
 #if USE_CMSIS_DSP
@@ -619,6 +643,69 @@ static bool matrix3Inv(const vqf_real_t in[9], vqf_real_t out[9])
 #endif
 }
 
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+static void profile_gate_clear(vqf_state_t *const state)
+{
+    state->profileAge = 0.0f;
+    state->profileSinceFlip = 0.0f;
+    state->profileActive = false;
+    for (int i = 0; i < 3; ++i) {
+        state->profileSign[i] = 0;
+        state->profileFlips[i] = 0;
+        state->profileAngle[i] = 0.0f;
+    }
+}
+
+static void profile_reset(vqf_state_t *const state)
+{
+    profile_gate_clear(state);
+    vqf_fill_real(state->profileGyr, 3, 0.0f);
+    vqf_fill_real(state->profileAcc, 3, 0.0f);
+    vqf_fill_double(state->profileGyrState, 6, NaN);
+    vqf_fill_double(state->profileAccState, 6, NaN);
+}
+
+static void profile_gate(vqf_state_t *const state, vqf_real_t Ts, const vqf_real_t gyr[3])
+{
+    const vqf_real_t d2r = (vqf_real_t)(M_PIf / 180.0f);
+    const vqf_real_t cap = VQF_OSCILLATION_RATE_CAP_DPS * d2r;
+    if (gyr[0]*gyr[0] + gyr[1]*gyr[1] + gyr[2]*gyr[2] > cap*cap) {
+        profile_gate_clear(state);
+        return;
+    }
+    bool flipped = false;
+    vqf_real_t excursion = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const vqf_real_t deviation = gyr[i] - state->profileGyr[i];
+        state->profileAngle[i] += deviation * Ts;
+        excursion += state->profileAngle[i] * state->profileAngle[i];
+        int sign = deviation > VQF_OSCILLATION_REVERSAL_THRESHOLD_DPS*d2r ? 1
+                 : deviation < -VQF_OSCILLATION_REVERSAL_THRESHOLD_DPS*d2r ? -1 : 0;
+        if (sign && sign != state->profileSign[i]) {
+            if (state->profileSign[i]) {
+                if (state->profileFlips[i] < VQF_OSCILLATION_MIN_FLIPS) ++state->profileFlips[i];
+                flipped = true;
+            }
+            state->profileSign[i] = sign;
+        }
+    }
+    if (excursion > vqf_square(VQF_OSCILLATION_MAX_ANGLE_DEG*d2r)) {
+        profile_gate_clear(state);
+        return;
+    }
+    state->profileAge = vqf_min((vqf_real_t)(VQF_OSCILLATION_DWELL_S), state->profileAge + Ts);
+    state->profileSinceFlip = flipped ? 0.0f : state->profileSinceFlip + Ts;
+    if (state->profileSinceFlip > VQF_OSCILLATION_FLIP_TIMEOUT_S) {
+        profile_gate_clear(state);
+        return;
+    }
+    bool cycling = state->profileFlips[0] >= VQF_OSCILLATION_MIN_FLIPS ||
+                   state->profileFlips[1] >= VQF_OSCILLATION_MIN_FLIPS ||
+                   state->profileFlips[2] >= VQF_OSCILLATION_MIN_FLIPS;
+    state->profileActive = cycling && state->profileAge >= (vqf_real_t)(VQF_OSCILLATION_DWELL_S);
+}
+#endif
+
 
 
 
@@ -632,23 +719,44 @@ static void updateGyr_internal(vqf_params_t *const params, vqf_state_t *const st
     if (params->restBiasEstEnabled || params->magDistRejectionEnabled) {
         filterVec(gyr, 3, params->restFilterTau, Ts, coeffs->restGyrLpB, coeffs->restGyrLpA,
                   state->restGyrLpState, state->restLastGyrLp);
-
-        state->restLastSquaredDeviations[0] = vqf_square(gyr[0] - state->restLastGyrLp[0])
-                + vqf_square(gyr[1] - state->restLastGyrLp[1]) + vqf_square(gyr[2] - state->restLastGyrLp[2]);
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+        filterVec(gyr, 3, VQF_OSCILLATION_FILTER_TAU_S, Ts, coeffs->profileGyrB, coeffs->profileGyrA,
+                  state->profileGyrState, state->profileGyr);
+        if (params->restBiasEstEnabled) {
+            profile_gate(state, Ts, gyr);
+        } else {
+            profile_gate_clear(state);
+        }
+        const vqf_real_t *detectorGyr = state->profileActive ? state->profileGyr : state->restLastGyrLp;
+        vqf_real_t threshold = state->profileActive ? VQF_OSCILLATION_GYR_THRESHOLD_DPS : params->restThGyr;
+#else
+        const vqf_real_t *detectorGyr = state->restLastGyrLp;
+        vqf_real_t threshold = params->restThGyr;
+#endif
+        state->restLastSquaredDeviations[0] = vqf_square(gyr[0] - detectorGyr[0])
+                + vqf_square(gyr[1] - detectorGyr[1]) + vqf_square(gyr[2] - detectorGyr[2]);
 
         vqf_real_t biasClip = params->biasClip*(vqf_real_t)(M_PIf/180.0f);
         bool gyrFailure = state->restLastSquaredDeviations[0]
-                >= vqf_square(params->restThGyr*(vqf_real_t)(M_PIf/180.0f));
+                >= vqf_square(threshold*(vqf_real_t)(M_PIf/180.0f));
 #ifdef VQF_REST_TRANSITION
         gyrFailure = vqf_rest_transition_failure(params, state, gyr, Ts, gyrFailure);
 #endif
         if (gyrFailure
-                || fabsf(state->restLastGyrLp[0]) > biasClip || fabsf(state->restLastGyrLp[1]) > biasClip
-                || fabsf(state->restLastGyrLp[2]) > biasClip) {
+                || fabsf(detectorGyr[0]) > biasClip || fabsf(detectorGyr[1]) > biasClip
+                || fabsf(detectorGyr[2]) > biasClip) {
             state->restT = 0.0;
             state->restDetected = false;
         }
     }
+
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    /* A gyro-side rejection can occur between accelerometer corrections. */
+    if (!state->restDetected) {
+        state->riskActive = false;
+        state->riskAge = 0.0f;
+    }
+#endif
 
     // remove estimated gyro bias
     vqf_real_t gyrNoBias[3] = {gyr[0]-state->bias[0], gyr[1]-state->bias[1], gyr[2]-state->bias[2]};
@@ -701,9 +809,15 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
     if (params->restBiasEstEnabled) {
         filterVec(acc, 3, params->restFilterTau, Ts, coeffs->restAccLpB, coeffs->restAccLpA,
                   state->restAccLpState, state->restLastAccLp);
-
-        state->restLastSquaredDeviations[1] = vqf_square(acc[0] - state->restLastAccLp[0])
-                + vqf_square(acc[1] - state->restLastAccLp[1]) + vqf_square(acc[2] - state->restLastAccLp[2]);
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+        filterVec(acc, 3, VQF_OSCILLATION_FILTER_TAU_S, Ts, coeffs->profileAccB, coeffs->profileAccA,
+                  state->profileAccState, state->profileAcc);
+        const vqf_real_t *detectorAcc = state->profileActive ? state->profileAcc : state->restLastAccLp;
+#else
+        const vqf_real_t *detectorAcc = state->restLastAccLp;
+#endif
+        state->restLastSquaredDeviations[1] = vqf_square(acc[0] - detectorAcc[0])
+                + vqf_square(acc[1] - detectorAcc[1]) + vqf_square(acc[2] - detectorAcc[2]);
 
         if (state->restLastSquaredDeviations[1] >= vqf_square(params->restThAcc)) {
             state->restT = 0.0;
@@ -788,12 +902,30 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
 #else
         bool restSelected = state->restDetected && params->restBiasEstEnabled;
 #endif
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+        if (!restSelected) {
+            state->riskActive = false;
+            state->riskAge = 0.0f;
+        } else if (!state->riskActive) {
+            state->riskActive = true;
+            state->riskAge = 0.0f;
+        }
+#endif
         if (restSelected) {
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+            const vqf_real_t *observation = state->profileActive ? state->profileGyr : state->restLastGyrLp;
+            e[0] = observation[0] - state->bias[0];
+            e[1] = observation[1] - state->bias[1];
+            e[2] = observation[2] - state->bias[2];
+            matrix3SetToScaledIdentity(1.0, R);
+            vqf_fill_real(w, 3, state->profileActive ? coeffs->profileBiasW : coeffs->biasRestW);
+#else
             e[0] = state->restLastGyrLp[0] - state->bias[0];
             e[1] = state->restLastGyrLp[1] - state->bias[1];
             e[2] = state->restLastGyrLp[2] - state->bias[2];
             matrix3SetToScaledIdentity(1.0, R);
             vqf_fill_real(w, 3, coeffs->biasRestW);
+#endif
 #if defined(VQF_FAST_REST_RECOVERY) || defined(VQF_CYCLE_BIAS_OBSERVATION)
             vqf_rest_bias_observation(params, state, coeffs, e, w);
 #endif
@@ -824,6 +956,30 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
         if (w[0] >= 0) {
 #ifdef VQF_ADAPTIVE_BIAS
             vqf_bias_policy_weights(params, state, coeffs, R, e, w);
+#endif
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+            if (restSelected) {
+                if (state->riskAge < VQF_EARLY_REST_GUARD_DURATION_S) {
+                    const vqf_real_t e2 = e[0]*e[0] + e[1]*e[1] + e[2]*e[2];
+                    const vqf_real_t th = VQF_EARLY_REST_INNOVATION_THRESHOLD_DPS*(M_PIf/180.0f);
+                    const vqf_real_t th2 = th*th;
+                    if (e2 > th2) {
+                        /* H=I for rest. Bound the largest eigenvalue using the
+                         * largest absolute row sum, including off-diagonals. */
+                        const vqf_real_t *p = state->biasP;
+                        const vqf_real_t p0 = VQF_FABS(p[0]) + VQF_FABS(p[1]) + VQF_FABS(p[2]);
+                        const vqf_real_t p1 = VQF_FABS(p[3]) + VQF_FABS(p[4]) + VQF_FABS(p[5]);
+                        const vqf_real_t p2 = VQF_FABS(p[6]) + VQF_FABS(p[7]) + VQF_FABS(p[8]);
+                        const vqf_real_t bound = VQF_FMAX(p0, VQF_FMAX(p1, p2));
+                        const vqf_real_t strength = (e2-th2)/(e2+th2);
+                        const vqf_real_t floorw = bound*(VQF_EARLY_REST_GUARD_TAU_S/Ts)*strength;
+                        if (floorw > w[0]) {
+                            w[0] = w[1] = w[2] = floorw;
+                        }
+                    }
+                }
+                state->riskAge += Ts;
+            }
 #endif
             // clip disagreement to -2..2 °/s
             // (this also effectively limits the harm done by the first inclination correction step)
@@ -1175,7 +1331,12 @@ bool getMagDistDetected(vqf_state_t *const state)
 
 void getRelativeRestDeviations(vqf_params_t *const params, vqf_state_t *const state, vqf_real_t out[2])
 {
-    out[0] = VQF_SQRT(state->restLastSquaredDeviations[0]) / (params->restThGyr*(vqf_real_t)(M_PIf/180.0f));
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    vqf_real_t gyrThreshold = state->profileActive ? VQF_OSCILLATION_GYR_THRESHOLD_DPS : params->restThGyr;
+#else
+    vqf_real_t gyrThreshold = params->restThGyr;
+#endif
+    out[0] = VQF_SQRT(state->restLastSquaredDeviations[0]) / (gyrThreshold*(vqf_real_t)(M_PIf/180.0f));
     out[1] = VQF_SQRT(state->restLastSquaredDeviations[1]) / params->restThAcc;
 }
 
@@ -1218,6 +1379,11 @@ void setRestBiasEstEnabled(vqf_params_t *const params, vqf_state_t *const state,
     }
     params->restBiasEstEnabled = enabled;
     state->restDetected = false;
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    state->riskActive = false;
+    state->riskAge = 0.0f;
+    profile_reset(state);
+#endif
 
     vqf_fill_real(state->restLastSquaredDeviations, 2, 0.0);
     state->restT = 0.0;
@@ -1288,6 +1454,11 @@ void setRestDetectionThresholds(vqf_params_t *const params, vqf_real_t thGyr, vq
 
 void resetState(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs)
 {
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    state->riskActive = false;
+    state->riskAge = 0.0f;
+    profile_reset(state);
+#endif
     quatSetToIdentity(state->gyrQuat);
     quatSetToIdentity(state->accQuat);
     state->delta = 0.0;
@@ -1376,6 +1547,13 @@ void setup(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *c
 
     filterCoeffs(params->restFilterTau, coeffs->gyrTs, coeffs->restGyrLpB, coeffs->restGyrLpA);
     filterCoeffs(params->restFilterTau, coeffs->accTs, coeffs->restAccLpB, coeffs->restAccLpA);
+
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    filterCoeffs(VQF_OSCILLATION_FILTER_TAU_S, coeffs->gyrTs, coeffs->profileGyrB, coeffs->profileGyrA);
+    filterCoeffs(VQF_OSCILLATION_FILTER_TAU_S, coeffs->accTs, coeffs->profileAccB, coeffs->profileAccA);
+    const vqf_real_t profileP = vqf_square(VQF_OSCILLATION_REST_BIAS_SIGMA_DPS*100.0f);
+    coeffs->profileBiasW = vqf_square(profileP) / coeffs->biasV + profileP;
+#endif
 
     coeffs->kMagRef = gainFromTau(params->magRefTau, coeffs->magTs);
     if (params->magCurrentTau > 0) {
