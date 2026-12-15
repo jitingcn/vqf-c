@@ -44,6 +44,59 @@ int main() {
     return 0;
 }
 ```
+
+## Optional exact arithmetic for mixed precision
+
+On targets that emulate double precision, three switches can reduce the cost of
+the filter while retaining its double-precision history and coefficients. Define
+any combination when compiling `src/vqf.c`. All three are off by default and
+have no effect in `VQF_SINGLE_PRECISION` builds.
+
+| Switch | Operations replaced |
+| --- | --- |
+| `VQF_EXACT_LP` | Three feed-forward products per steady-state Butterworth step |
+| `VQF_EXACT_MEAN` | Divisions by the shared sample count during filter initialization |
+| `VQF_EXACT_INV` | Nine divisions by the determinant in the 3×3 inverse |
+
+For example, to enable all three with GCC or Clang, use
+
+```sh
+cc -std=c11 -O2 -fno-fast-math -ffp-contract=off \
+   -DVQF_EXACT_LP -DVQF_EXACT_MEAN -DVQF_EXACT_INV -c src/vqf.c
+```
+
+The comparison is with the same mixed-precision build and parameters under
+IEEE 754 binary32/binary64, matching integer and float byte order, round to
+nearest with ties to even, gradual underflow, and no excess precision or
+contraction. Keep these settings for both builds. The code checks the type
+widths and rejects fast-math, but the caller must ensure the floating-point
+environment. Exception flags and NaN payloads are outside the guarantee.
+
+The low-pass path checks for symmetric coefficients before reusing a rounded
+product. The division paths share a reciprocal estimate and check each candidate
+against an integer bound that accounts for both roundings in `(float)(a / d)`.
+If a check fails, the original expression runs. Check code size, stack and
+worst-case latency on your target, especially when enabling the inverse.
+
+### Verification
+
+Run `tests/exact/run.sh` with a C11 compiler and a POSIX dynamic loader.
+It compares full state and outputs after each operation, tests each switch
+combination, then stresses the arithmetic directly. Set `CC` and `CFLAGS`
+to select a compiler and optimization level.
+
+The [Lean proof](tests/exact/lean/Exact.lean) models the significand arithmetic,
+the division guard, and equality of state traces for a shared deterministic
+caller. The correspondence to C, compiler behavior and floating-point environment
+are assumptions. Lean is only needed to check the proof. With Lean and Lake
+available through elan, run
+
+```sh
+cd tests/exact/lean
+lake exe cache get Mathlib.Tactic.Linarith Mathlib.Tactic.Ring
+lake env lean Exact.lean
+```
+
 ## TODO
 
 - Integrate CMSIS-DSP library functions for mathematics and filtering to replace current implementations, aiming to achieve better runtime performance.

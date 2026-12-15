@@ -355,10 +355,171 @@ static void filterAdaptStateForCoeffChange(const vqf_real_t last_y[], size_t N, 
     }
 }
 
+/* Optional mixed-precision kernels. Requires IEC 60559 binary32/binary64
+ * (same byte order as integers), RN-even, no contraction or fast-math.
+ * The contract covers returned values and state. Exception flags may differ.
+ * Opt in via VQF_EXACT_LP, VQF_EXACT_INV and/or VQF_EXACT_MEAN. */
+#if defined(VQF_MIXED_PRECISION) && !defined(VQF_SINGLE_PRECISION) && \
+    (defined(VQF_EXACT_LP) || defined(VQF_EXACT_INV) || defined(VQF_EXACT_MEAN))
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || \
+    FLT_EVAL_METHOD != 0 || FLT_RADIX != 2 || DBL_MIN_EXP != -1021 || FLT_MIN_EXP != -125 || \
+    FLT_MANT_DIG != 24 || DBL_MANT_DIG != 53 || DBL_MAX_EXP != 1024 || FLT_MAX_EXP != 128
+#error "Exact kernels require binary32/binary64, no excess precision or fast-math"
+#endif
+_Static_assert(sizeof(double) == sizeof(uint64_t) && sizeof(float) == sizeof(uint32_t),
+               "Unexpected float layout");
+
+static inline uint64_t vqf_bits64(double x)
+{
+    uint64_t v;
+    memcpy(&v, &x, sizeof v);
+    return v;
+}
+
+#ifdef VQF_EXACT_LP
+static inline uint32_t vqf_bits32(float x)
+{
+    uint32_t v;
+    memcpy(&v, &x, sizeof v);
+    return v;
+}
+#endif
+
+#define VQF_UNIT (UINT64_C(1) << 52)
+#define VQF_FRAC (VQF_UNIT - 1)
+
+/* The differential tests count fast paths and fallbacks. */
+#ifndef VQF_EXACT_HIT
+#define VQF_EXACT_HIT(kind) ((void)0)
+#endif
+
+#ifdef VQF_EXACT_LP
+#define VQF_USE_LP
+/* In the accepted normal range, the three feed-forward products are
+ * P, 2P, P. Compute RN64(b0*x) with two widening unsigned multiplies.
+ * Keep every rounding bit. Sign is handled separately, including -0. */
+static inline bool vqf_products(const double b[3], float x, double *p, double *p2)
+{
+    const uint64_t u = vqf_bits64(b[0]);
+    const uint32_t v = vqf_bits32(x);
+    const unsigned eb = (unsigned)(u >> 52) & 2047u;
+    const unsigned ex = (v >> 23) & 255u;
+    /* These bounds leave room for every normal float x, a rounding carry
+     * and the doubled product without reaching a binary64 exponent limit. */
+    if (eb < 200 || eb > 1800 || ex == 255 ||
+        vqf_bits64(b[2]) != u || vqf_bits64(b[1]) != u + VQF_UNIT) {
+        return false;
+    }
+    const uint64_t sign = (u ^ ((uint64_t)v << 32)) & (UINT64_C(1) << 63);
+    uint64_t z = sign, twice = sign;
+    if (ex == 0) {
+        if (v & 0x7fffffu) {
+            return false;
+        }
+    } else {
+        const uint64_t B = (u & VQF_FRAC) | VQF_UNIT;
+        const uint32_t m = (v & 0x7fffffu) | 0x800000u;
+        /* Split B into 30 high bits and 23 low bits. */
+        const uint64_t l = (uint64_t)((uint32_t)B & 0x7fffffu) * m;
+        uint64_t h = (uint64_t)(uint32_t)(B >> 23) * m + (l >> 23);
+        uint32_t rem = (uint32_t)l & 0x7fffffu;
+        const unsigned shift = h >= 2 * VQF_UNIT;
+        if (shift) {
+            rem |= ((uint32_t)h & 1u) << 23;
+            h >>= 1;
+        }
+        const uint32_t half = UINT32_C(1) << (22 + shift);
+        h += rem > half || (rem == half && (h & 1u));
+        /* The implicit leading one contributes one exponent unit. */
+        z |= ((uint64_t)(eb + ex - 128 + shift) << 52) + h;
+        twice = z + VQF_UNIT;
+    }
+    memcpy(p, &z, sizeof z);
+    memcpy(p2, &twice, sizeof twice);
+    return true;
+}
+#endif
+
+#if defined(VQF_EXACT_INV) || defined(VQF_EXACT_MEAN)
+#ifdef VQF_EXACT_INV
+#define VQF_USE_INV
+#endif
+#ifdef VQF_EXACT_MEAN
+#define VQF_USE_MEAN
+#endif
+/* The reciprocal is only a proposal. Both operands may use all 53 bits.
+ * The residual bounds in tests/exact/lean/Exact.lean cover both roundings. */
+static inline uint64_t vqf_seed(uint64_t D)
+{
+    /* Use the high 32 bits of D for one reciprocal refinement per denominator. */
+    const uint32_t d = (uint32_t)(D >> 21);
+    const uint32_t a = 0x7fffffffu / ((d >> 16) + 1u);
+    return ((uint64_t)a << 17) - (((uint64_t)d * (a * a)) >> 31);
+}
+
+static inline float vqf_quot(double a, double det, uint64_t D, uint64_t seed)
+{
+    const uint64_t u = vqf_bits64(a), v = vqf_bits64(det);
+    const int ea = (int)(u >> 52) & 2047, ed = (int)(v >> 52) & 2047;
+    const uint32_t sign = (uint32_t)((u ^ v) >> 32) & 0x80000000u;
+    uint32_t bits = sign;
+    float answer;
+    if (ed == 0 || ed == 2047 || ea == 2047) {
+        goto slow;
+    }
+    if ((u << 1) != 0) {
+        if (!ea) {
+            goto slow;
+        }
+        const uint64_t A = (u & VQF_FRAC) | VQF_UNIT;
+        const int sh = A < D;
+        const int e = ea - ed + 127 - sh;
+        if (e < 1 || e > 253) {
+            goto slow;
+        }
+        /* In binary32 significand units the quotient is x * 2^16 / D,
+         * in [2^23, 2^24). Allow q to carry into the next exponent. */
+        const uint64_t x = A << (7 + sh);
+        const uint32_t top = (uint32_t)(x >> 30);
+        const uint64_t q = (top * seed + (UINT64_C(1) << 37)) >> 38;
+        if (q < 0x800000u || q > 0x1000000u) {
+            goto slow;
+        }
+        /* Accept only if 2 * (|q*h - x| + 2^25) < h. The margin covers
+         * the dropped 16 bits of D and the first (binary64) rounding.
+         * Test both directions to avoid unsigned subtraction. */
+        const uint64_t h = D >> 16, y = q * h;
+        const uint64_t margin = UINT64_C(1) << 25;
+        if (2*(y + margin) >= 2*x + h || 2*(x + margin) >= 2*y + h) {
+            goto slow;
+        }
+        bits |= ((uint32_t)(e-1) << 23) + (uint32_t)q;
+    }
+    memcpy(&answer, &bits, sizeof answer);
+    VQF_EXACT_HIT(inv);
+    return answer;
+slow:
+    VQF_EXACT_HIT(div);
+    return (float)(a/det);
+}
+#endif // VQF_EXACT_INV || VQF_EXACT_MEAN
+#endif // mixed-precision kernels
+
 static vqf_real_t filterStep(vqf_real_t x, const vqf_double_t b[3], const vqf_double_t a[2], vqf_double_t state[2])
 {
     // difference equations based on scipy.signal.lfilter documentation
     // assumes that a0 == 1.0
+#ifdef VQF_USE_LP
+    double p, twice;
+    if (vqf_products(b, x, &p, &twice)) {
+        VQF_EXACT_HIT(lp);
+        const double y = p + state[0];
+        state[0] = twice - a[0]*y + state[1];
+        state[1] = p - a[1]*y;
+        return (float)y;
+    }
+    VQF_EXACT_HIT(mul);
+#endif
     vqf_double_t y = b[0]*x + state[0];
     state[0] = b[1]*x - a[0]*y + state[1];
     state[1] = b[2]*x - a[1]*y;
@@ -380,9 +541,17 @@ static void filterVec(const vqf_real_t x[], size_t N, vqf_real_t tau, vqf_real_t
             }
         }
         state[1]++;
+#ifdef VQF_USE_MEAN
+        const uint64_t denom = (vqf_bits64(state[1]) & VQF_FRAC) | VQF_UNIT;
+        const uint64_t seed = vqf_seed(denom);
+#endif
         for (size_t i = 0; i < N; i++) {
             state[2+i] += x[i];
+#ifdef VQF_USE_MEAN
+            out[i] = vqf_quot(state[2+i], state[1], denom, seed);
+#else
             out[i] = state[2+i]/state[1];
+#endif
         }
         if (state[1]*Ts >= tau) {
             for(size_t i = 0; i < N; i++) {
@@ -629,6 +798,14 @@ static bool matrix3Inv(const vqf_real_t in[9], vqf_real_t out[9])
     }
 
     // out = [A D G; B E H; C F I]/det
+#ifdef VQF_USE_INV
+    const uint64_t denom = (vqf_bits64(det) & VQF_FRAC) | VQF_UNIT;
+    const uint64_t seed = vqf_seed(denom);
+    const double adj[9] = {A, D, G, B, E, H, C, F, I};
+    for (unsigned i = 0; i < 9; ++i) {
+        out[i] = vqf_quot(adj[i], det, denom, seed);
+    }
+#else
     out[0] = A/det;
     out[1] = D/det;
     out[2] = G/det;
@@ -638,6 +815,7 @@ static bool matrix3Inv(const vqf_real_t in[9], vqf_real_t out[9])
     out[6] = C/det;
     out[7] = F/det;
     out[8] = I/det;
+#endif
 
     return true;
 #endif
