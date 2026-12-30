@@ -41,7 +41,7 @@ static void ratio(double a, double det)
 static void product(double b0, float x)
 {
     double b[3] = {b0, b0 * 2, b0}, p, t;
-    if (vqf_products(b, x, &p, &t)) {
+    if (vqf_products(vqf_lp_coefficient(b), x, &p, &t)) {
         assert(vqf_bits64(p) == vqf_bits64(b0 * (double)x));
         assert(vqf_bits64(t) == vqf_bits64(b[1] * (double)x));
         ++hit_lp;
@@ -96,13 +96,13 @@ int main(void)
     ratio(0x1.000001p0, 1.);
     assert(hit_lp && hit_mul && hit_inv && hit_div);
     b[2] = 0.;
-    assert(!vqf_products(b, 1, &p, &t));
+    assert(!vqf_lp_coefficient(b));
     b[2] = 1;
     b[1] = 0;
-    assert(!vqf_products(b, 1, &p, &t));
+    assert(!vqf_lp_coefficient(b));
     b[1] = 2;
-    assert(!vqf_products(b, INFINITY, &p, &t));
-    assert(!vqf_products(b, NAN, &p, &t));
+    assert(!vqf_products(vqf_lp_coefficient(b), INFINITY, &p, &t));
+    assert(!vqf_products(vqf_lp_coefficient(b), NAN, &p, &t));
     printf("PASS products %llu/%llu and quotients %llu/%llu (accepted/fallback)\n",
            (unsigned long long)hit_lp, (unsigned long long)hit_mul, (unsigned long long)hit_inv,
            (unsigned long long)hit_div);

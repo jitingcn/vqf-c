@@ -196,7 +196,7 @@ static vqf_real_t norm(const vqf_real_t vec[], size_t N)
 static void normalize(vqf_real_t vec[], size_t N)
 {
     vqf_real_t n = norm(vec, N);
-    if (n < EPS) {
+    if (n == 1.0f || n < EPS) {
         return;
     }
 #if USE_CMSIS_DSP
@@ -398,16 +398,24 @@ static inline uint32_t vqf_bits32(float x)
 /* In the accepted normal range, the three feed-forward products are
  * P, 2P, P. Compute RN64(b0*x) with two widening unsigned multiplies.
  * Keep every rounding bit. Sign is handled separately, including -0. */
-static inline bool vqf_products(const double b[3], float x, double *p, double *p2)
+static inline uint64_t vqf_lp_coefficient(const double b[3])
 {
     const uint64_t u = vqf_bits64(b[0]);
+    const unsigned eb = (unsigned)(u >> 52) & 2047u;
+    /* These bounds leave room for every normal float x, a rounding carry
+     * and the doubled product without reaching a binary64 exponent limit. */
+    if (eb < 200 || eb > 1800 || vqf_bits64(b[2]) != u || vqf_bits64(b[1]) != u + VQF_UNIT) {
+        return 0;
+    }
+    return u;
+}
+
+static inline bool vqf_products(uint64_t u, float x, double *p, double *p2)
+{
     const uint32_t v = vqf_bits32(x);
     const unsigned eb = (unsigned)(u >> 52) & 2047u;
     const unsigned ex = (v >> 23) & 255u;
-    /* These bounds leave room for every normal float x, a rounding carry
-     * and the doubled product without reaching a binary64 exponent limit. */
-    if (eb < 200 || eb > 1800 || ex == 255 ||
-        vqf_bits64(b[2]) != u || vqf_bits64(b[1]) != u + VQF_UNIT) {
+    if (!u || ex == 255) {
         return false;
     }
     const uint64_t sign = (u ^ ((uint64_t)v << 32)) & (UINT64_C(1) << 63);
@@ -505,27 +513,6 @@ slow:
 #endif // VQF_EXACT_INV || VQF_EXACT_MEAN
 #endif // mixed-precision kernels
 
-static vqf_real_t filterStep(vqf_real_t x, const vqf_double_t b[3], const vqf_double_t a[2], vqf_double_t state[2])
-{
-    // difference equations based on scipy.signal.lfilter documentation
-    // assumes that a0 == 1.0
-#ifdef VQF_USE_LP
-    double p, twice;
-    if (vqf_products(b, x, &p, &twice)) {
-        VQF_EXACT_HIT(lp);
-        const double y = p + state[0];
-        state[0] = twice - a[0]*y + state[1];
-        state[1] = p - a[1]*y;
-        return (float)y;
-    }
-    VQF_EXACT_HIT(mul);
-#endif
-    vqf_double_t y = b[0]*x + state[0];
-    state[0] = b[1]*x - a[0]*y + state[1];
-    state[1] = b[2]*x - a[1]*y;
-    return y;
-}
-
 static void filterVec(const vqf_real_t x[], size_t N, vqf_real_t tau, vqf_real_t Ts, const vqf_double_t b[3],
                     const vqf_double_t a[2], vqf_double_t state[], vqf_real_t out[])
 {
@@ -561,8 +548,27 @@ static void filterVec(const vqf_real_t x[], size_t N, vqf_real_t tau, vqf_real_t
         return;
     }
 
+#ifdef VQF_USE_LP
+    const uint64_t coefficient = vqf_lp_coefficient(b);
+#endif
     for (size_t i = 0; i < N; i++) {
-        out[i] = filterStep(x[i], b, a, state+2*i);
+        vqf_double_t *delay = state + 2*i;
+#ifdef VQF_USE_LP
+        double p, twice;
+        if (vqf_products(coefficient, x[i], &p, &twice)) {
+            VQF_EXACT_HIT(lp);
+            const double y = p + delay[0];
+            delay[0] = twice - a[0]*y + delay[1];
+            delay[1] = p - a[1]*y;
+            out[i] = (float)y;
+            continue;
+        }
+        VQF_EXACT_HIT(mul);
+#endif
+        const vqf_double_t y = b[0]*x[i] + delay[0];
+        delay[0] = b[1]*x[i] - a[0]*y + delay[1];
+        delay[1] = b[2]*x[i] - a[1]*y;
+        out[i] = y;
     }
 }
 
@@ -1040,7 +1046,8 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
         vqf_real_t biasClip = params->biasClip*(vqf_real_t)(M_PIf/180.0f);
 
         vqf_real_t accGyrQuat[4];
-        vqf_real_t R[9];
+        vqf_real_t rotation[9];
+        vqf_real_t *R = rotation;
 #ifndef VQF_NO_MOTION_BIAS_ESTIMATION
         vqf_real_t *biasLp = state->motionBiasEstLastBiasLp;
 #else
@@ -1064,11 +1071,11 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
         biasLp[1] = R[3]*state->bias[0] + R[4]*state->bias[1] + R[5]*state->bias[2];
 
         // low-pass filter R and R*b_hat
-        filterVec(R, 9, params->tauAcc, Ts, coeffs->accLpB, coeffs->accLpA, state->motionBiasEstRLpState, R);
 #ifndef VQF_NO_MOTION_BIAS_ESTIMATION
-        // R is reused as the rest-bias observation matrix below; retain its actual filtered output first.
-        memcpy(state->motionBiasEstLastR, R, sizeof(state->motionBiasEstLastR));
+        // setTauAcc and bias rebasing need the latest filtered rotation even at rest.
+        R = state->motionBiasEstLastR;
 #endif
+        filterVec(rotation, 9, params->tauAcc, Ts, coeffs->accLpB, coeffs->accLpA, state->motionBiasEstRLpState, R);
         filterVec(biasLp, 2, params->tauAcc, Ts, coeffs->accLpB, coeffs->accLpA, state->motionBiasEstBiasLpState,
                   biasLp);
 
@@ -1095,13 +1102,11 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
             e[0] = observation[0] - state->bias[0];
             e[1] = observation[1] - state->bias[1];
             e[2] = observation[2] - state->bias[2];
-            matrix3SetToScaledIdentity(1.0, R);
             vqf_fill_real(w, 3, state->profileActive ? coeffs->profileBiasW : coeffs->biasRestW);
 #else
             e[0] = state->restLastGyrLp[0] - state->bias[0];
             e[1] = state->restLastGyrLp[1] - state->bias[1];
             e[2] = state->restLastGyrLp[2] - state->bias[2];
-            matrix3SetToScaledIdentity(1.0, R);
             vqf_fill_real(w, 3, coeffs->biasRestW);
 #endif
 #if defined(VQF_FAST_REST_RECOVERY) || defined(VQF_CYCLE_BIAS_OBSERVATION)
@@ -1133,6 +1138,10 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
         }
         if (w[0] >= 0) {
 #ifdef VQF_ADAPTIVE_BIAS
+            if (restSelected) {
+                R = rotation;
+                matrix3SetToScaledIdentity(1.0, R);
+            }
             vqf_bias_policy_weights(params, state, coeffs, R, e, w);
 #endif
 #ifdef VQF_BOUNDED_OSCILLATION_REST
@@ -1165,13 +1174,19 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
 
             // step 2: K = P R^T inv(W + R P R^T)
             vqf_real_t K[9];
-            matrix3MultiplyTpsSecond(state->biasP, R, K); // K = P R^T
-            matrix3Multiply(R, K, K); // K = R P R^T
+            if (restSelected) {
+                memcpy(K, state->biasP, sizeof(K)); // R = I
+            } else {
+                matrix3MultiplyTpsSecond(state->biasP, R, K); // K = P R^T
+                matrix3Multiply(R, K, K); // K = R P R^T
+            }
             K[0] += w[0];
             K[4] += w[1];
             K[8] += w[2]; // K = W + R P R^T
             matrix3Inv(K, K); // K = inv(W + R P R^T)
-            matrix3MultiplyTpsFirst(R, K, K); // K = R^T inv(W + R P R^T)
+            if (!restSelected) {
+                matrix3MultiplyTpsFirst(R, K, K); // K = R^T inv(W + R P R^T)
+            }
             matrix3Multiply(state->biasP, K, K); // K = P R^T inv(W + R P R^T)
 
             // step 3: bias = bias + K (y - R bias) = bias + K e
@@ -1188,8 +1203,12 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
             {
                 // 4a: A = I - K*R
                 vqf_real_t A[9];
-                matrix3Multiply(K, R, A);
-                for(int i = 0; i < 9; i++) A[i] = -A[i];
+                if (restSelected) {
+                    for (int i = 0; i < 9; i++) A[i] = -K[i];
+                } else {
+                    matrix3Multiply(K, R, A);
+                    for (int i = 0; i < 9; i++) A[i] = -A[i];
+                }
                 A[0] += 1.0; A[4] += 1.0; A[8] += 1.0;
 
                 // 4b: P = A * P * A^T
@@ -1207,7 +1226,9 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
             }
 #else
             // step 4: P = P - K R P (conventional update)
-            matrix3Multiply(K, R, K); // K = K R
+            if (!restSelected) {
+                matrix3Multiply(K, R, K); // K = K R
+            }
             matrix3Multiply(K, state->biasP, K); // K = K R P
             for(size_t i = 0; i < 9; i++) {
                 state->biasP[i] -= K[i];
