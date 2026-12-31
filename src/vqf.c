@@ -49,7 +49,6 @@ static inline vqf_real_t vqf_atan2(vqf_real_t y, vqf_real_t x) {
 
 #ifdef VQF_BOUNDED_OSCILLATION_REST
 /* Bounded-oscillation detection and rest-observation tuning. */
-#define VQF_OSCILLATION_FILTER_TAU_S              12.0f
 #define VQF_OSCILLATION_GYR_THRESHOLD_DPS         3.2949740886688232f
 #define VQF_OSCILLATION_REST_BIAS_SIGMA_DPS       0.015572766773402691f
 #define VQF_OSCILLATION_RATE_CAP_DPS              7.4f
@@ -65,9 +64,11 @@ static inline vqf_real_t vqf_atan2(vqf_real_t y, vqf_real_t x) {
 #if defined(VQF_SINGLE_PRECISION) || defined(VQF_MIXED_PRECISION)
 #define VQF_FABS fabsf
 #define VQF_FMAX fmaxf
+#define VQF_TAN tanf
 #else
 #define VQF_FABS fabs
 #define VQF_FMAX fmax
+#define VQF_TAN tan
 #endif
 #endif
 
@@ -341,6 +342,7 @@ static void filterInitialState(vqf_real_t x0, const vqf_double_t b[], const vqf_
     out[1] = x0*(b[2] - a[1]);
 }
 
+#ifndef VQF_BOUNDED_OSCILLATION_REST
 static void filterAdaptStateForCoeffChange(const vqf_real_t last_y[], size_t N, const vqf_double_t b_old[3],
                                          const vqf_double_t a_old[2], const vqf_double_t b_new[3],
                                          const vqf_double_t a_new[2], vqf_double_t state[])
@@ -354,6 +356,8 @@ static void filterAdaptStateForCoeffChange(const vqf_real_t last_y[], size_t N, 
         state[1+2*i] = state[1+2*i] + (b_old[0] + b_old[1] - b_new[0] - b_new[1] - a_old[0] + a_new[0])*last_y[i];
     }
 }
+
+#endif
 
 /* Optional mixed-precision kernels. Requires IEC 60559 binary32/binary64
  * (same byte order as integers), RN-even, no contraction or fast-math.
@@ -828,25 +832,198 @@ static bool matrix3Inv(const vqf_real_t in[9], vqf_real_t out[9])
 }
 
 #ifdef VQF_BOUNDED_OSCILLATION_REST
+#ifdef __FAST_MATH__
+#error "Bounded-oscillation filters require compensated sums without fast-math"
+#endif
+
+/* Trapezoidal integrators avoid cancellation between nearly equal Butterworth delays. */
+static vqf_profile_coeffs_t profile_coeffs(vqf_real_t Ts, vqf_real_t tau)
+{
+    if (tau < Ts/2) {
+        return (vqf_profile_coeffs_t){0};
+    }
+    const vqf_real_t g = VQF_TAN(M_SQRT2 * Ts / (2 * tau));
+    const vqf_real_t damping = M_SQRT2 + g;
+    return (vqf_profile_coeffs_t){g, g / (1 + g*damping), damping};
+}
+
+static inline void profile_add(vqf_real_t *value, vqf_real_t *carry, vqf_real_t increment)
+{
+    /* At high sample rates an increment can be smaller than one ULP of gravity. */
+    const vqf_real_t delta = increment - *carry;
+    const vqf_real_t sum = *value + delta;
+    *carry = (sum - *value) - delta;
+    *value = sum;
+}
+
+static void profile_filter(const vqf_real_t x[3], vqf_real_t Ts, vqf_real_t tau,
+                           const vqf_profile_coeffs_t *c, vqf_profile_lp_t *lp, vqf_real_t out[3])
+{
+    if (lp->count >= 0) {
+        if (c->g == 0) {
+            memcpy(out, x, 3 * sizeof(*out));
+            return;
+        }
+        ++lp->count;
+        for (int i = 0; i < 3; ++i) {
+            profile_add(&lp->level[i], &lp->carry[i], x[i]);
+            out[i] = lp->level[i] / lp->count;
+        }
+        if ((vqf_double_t)lp->count * Ts >= tau) {
+            lp->count = -1;
+            for (int i = 0; i < 3; ++i) {
+                lp->level[i] = out[i];
+                lp->carry[i] = 0;
+            }
+        }
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        const vqf_real_t v = lp->velocity[i];
+        const vqf_real_t dv = c->gain * ((x[i] - lp->level[i]) - c->damping*v);
+        const vqf_real_t dy = c->g * (v + dv);
+        out[i] = lp->level[i] + dy;
+        profile_add(&lp->velocity[i], &lp->velocityCarry[i], 2*dv);
+        profile_add(&lp->level[i], &lp->carry[i], 2*dy);
+    }
+}
+
+static void inertial_lp(const vqf_real_t x[], int n, vqf_real_t Ts, vqf_real_t tau,
+                        const vqf_profile_coeffs_t *c, vqf_motion_axis_t axis[],
+                        int32_t *count, vqf_real_t last[])
+{
+    if (*count >= 0) {
+        ++*count;
+        const bool ready = (vqf_double_t)*count * Ts >= tau;
+        for (int i = 0; i < n; ++i) {
+            vqf_motion_axis_t *s = &axis[i];
+            profile_add(&s->level, &s->carry, x[i]);
+            last[i] = s->level / *count;
+            if (ready) {
+                s->level = c->g ? last[i] : 0;
+                s->carry = 0;
+            }
+        }
+        if (ready) {
+            *count = -1;
+        }
+        return;
+    }
+    if (!c->g) {
+        /* Identity coefficients still drain two old delays after setTauAcc. */
+        for (int i = 0; i < n; ++i) {
+            vqf_motion_axis_t *s = &axis[i];
+            last[i] = x[i] + ((double)s->level - s->carry);
+            s->level = s->velocity;
+            s->carry = s->velocityCarry;
+            s->velocity = s->velocityCarry = 0;
+        }
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        vqf_motion_axis_t *s = &axis[i];
+        const vqf_real_t v = s->velocity;
+        const vqf_real_t dv = c->gain * ((x[i] - s->level) - c->damping*v);
+        const vqf_real_t dy = c->g * (v + dv);
+        last[i] = s->level + dy;
+        profile_add(&s->velocity, &s->velocityCarry, 2*dv);
+        profile_add(&s->level, &s->carry, 2*dy);
+    }
+}
+
+static void inertial_adapt(vqf_motion_axis_t axis[], int n, int32_t count, const vqf_real_t last[],
+                           const vqf_profile_coeffs_t *old, const vqf_profile_coeffs_t *next)
+{
+    if (count >= 0) {
+        return;
+    }
+    const double d = 1 + (double)next->g*next->damping;
+    for (int i = 0; i < n; ++i) {
+        vqf_motion_axis_t *s = &axis[i];
+        const double y = last[i];
+        double l = (double)s->level - s->carry;
+        double v = (double)s->velocity - s->velocityCarry;
+        /* Preserve both direct-form delays relative to steady state at y. */
+        double r0 = l, r1 = v;
+        if (old->g) {
+            r0 = (1 - (double)old->g*old->gain)*(l-y) + old->gain*v;
+            r1 = r0 - 2*(l-y)/(1 + (double)old->g*old->damping);
+        }
+        if (next->g) {
+            const double dl = (r0-r1)*d/2;
+            l = y + dl;
+            v = (r0 - (1 - (double)next->g*next->gain)*dl)/next->gain;
+        } else {
+            l = r0;
+            v = r1;
+        }
+        s->level = l;
+        s->carry = (double)s->level - l;
+        s->velocity = v;
+        s->velocityCarry = (double)s->velocity - v;
+    }
+}
+
+static vqf_real_t profile_turn(vqf_turn_t *turn, vqf_real_t Ts, const vqf_real_t gyr[3],
+                               const vqf_real_t gravity[3])
+{
+    const vqf_real_t d2r = M_PIf / 180.0f;
+    /* Remove reference shifts before projection: gravity can move in sensor coordinates. */
+    const vqf_real_t yaw = gravity[0]*(gyr[0] - turn->offset[0])
+                         + gravity[1]*(gyr[1] - turn->offset[1])
+                         + gravity[2]*(gyr[2] - turn->offset[2]);
+    if (!turn->ready) {
+        turn->lp = turn->fast = turn->slow = turn->anchor = yaw;
+        turn->ready = true;
+    }
+    turn->lp += (Ts * 0.5f) * (yaw - turn->lp);
+    turn->fast += (Ts * 0.5f) * (turn->lp - turn->fast);
+    turn->slow += (Ts * 0.125f) * (turn->fast - turn->slow);
+
+    const vqf_real_t trend = turn->fast - turn->slow;
+    if (!turn->armed && turn->hold == 0) {
+        turn->quietAge = VQF_FABS(trend) < 0.008f*d2r ? turn->quietAge + Ts : 0;
+        turn->armed = turn->quietAge >= 24.0f;
+    }
+    if (turn->armed && VQF_FABS(trend) > 0.026f*d2r) {
+        const vqf_real_t age = trend*turn->trendAge > 0 ? VQF_FABS(turn->trendAge) : 0;
+        turn->trendAge = trend > 0 ? age + Ts : -(age + Ts);
+    } else {
+        turn->trendAge = 0;
+    }
+
+    if (turn->hold > 0 || VQF_FABS(turn->trendAge) >= 4.0f) {
+        if (turn->armed) {
+            turn->armed = false;
+            turn->quietAge = 0;
+        }
+        turn->hold += Ts;
+        const vqf_real_t diff = VQF_FABS(turn->fast - turn->anchor);
+        turn->quietAge = diff < 0.02f*d2r ? turn->quietAge + Ts : 0;
+        if (turn->quietAge >= 5.0f || turn->hold > 90.0f) {
+            turn->hold = 0;
+            turn->quietAge = 0;
+            turn->anchor = turn->slow;
+        } else {
+            return turn->anchor - yaw;
+        }
+    } else if (!turn->armed || VQF_FABS(trend) < 0.005f*d2r) {
+        turn->anchor += (Ts * 0.1f) * (turn->slow - turn->anchor);
+    }
+    return 0;
+}
+
 static void profile_gate_clear(vqf_state_t *const state)
 {
     state->profileAge = 0.0f;
     state->profileSinceFlip = 0.0f;
     state->profileActive = false;
+    state->turn = (vqf_turn_t){0};
     for (int i = 0; i < 3; ++i) {
         state->profileSign[i] = 0;
         state->profileFlips[i] = 0;
         state->profileAngle[i] = 0.0f;
     }
-}
-
-static void profile_reset(vqf_state_t *const state)
-{
-    profile_gate_clear(state);
-    vqf_fill_real(state->profileGyr, 3, 0.0f);
-    vqf_fill_real(state->profileAcc, 3, 0.0f);
-    vqf_fill_double(state->profileGyrState, 6, NaN);
-    vqf_fill_double(state->profileAccState, 6, NaN);
 }
 
 static void profile_gate(vqf_state_t *const state, vqf_real_t Ts, const vqf_real_t gyr[3])
@@ -901,11 +1078,11 @@ static void updateGyr_internal(vqf_params_t *const params, vqf_state_t *const st
 {
     // rest detection
     if (params->restBiasEstEnabled || params->magDistRejectionEnabled) {
-        filterVec(gyr, 3, params->restFilterTau, Ts, coeffs->restGyrLpB, coeffs->restGyrLpA,
-                  state->restGyrLpState, state->restLastGyrLp);
 #ifdef VQF_BOUNDED_OSCILLATION_REST
-        filterVec(gyr, 3, VQF_OSCILLATION_FILTER_TAU_S, Ts, coeffs->profileGyrB, coeffs->profileGyrA,
-                  state->profileGyrState, state->profileGyr);
+        profile_filter(gyr, Ts, params->restFilterTau, &coeffs->restGyrLp,
+                       &state->restGyrLpState, state->restLastGyrLp);
+        profile_filter(gyr, Ts, VQF_OSCILLATION_FILTER_TAU_S, &coeffs->profileGyrLp,
+                       &state->profileGyrState, state->profileGyr);
         if (params->restBiasEstEnabled) {
             profile_gate(state, Ts, gyr);
         } else {
@@ -914,6 +1091,8 @@ static void updateGyr_internal(vqf_params_t *const params, vqf_state_t *const st
         const vqf_real_t *detectorGyr = state->profileActive ? state->profileGyr : state->restLastGyrLp;
         vqf_real_t threshold = state->profileActive ? VQF_OSCILLATION_GYR_THRESHOLD_DPS : params->restThGyr;
 #else
+        filterVec(gyr, 3, params->restFilterTau, Ts, coeffs->restGyrLpB, coeffs->restGyrLpA,
+                  state->restGyrLpState, state->restLastGyrLp);
         const vqf_real_t *detectorGyr = state->restLastGyrLp;
         vqf_real_t threshold = params->restThGyr;
 #endif
@@ -991,13 +1170,15 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
 
     // rest detection
     if (params->restBiasEstEnabled) {
-        filterVec(acc, 3, params->restFilterTau, Ts, coeffs->restAccLpB, coeffs->restAccLpA,
-                  state->restAccLpState, state->restLastAccLp);
 #ifdef VQF_BOUNDED_OSCILLATION_REST
-        filterVec(acc, 3, VQF_OSCILLATION_FILTER_TAU_S, Ts, coeffs->profileAccB, coeffs->profileAccA,
-                  state->profileAccState, state->profileAcc);
+        profile_filter(acc, Ts, params->restFilterTau, &coeffs->restAccLp,
+                       &state->restAccLpState, state->restLastAccLp);
+        profile_filter(acc, Ts, VQF_OSCILLATION_FILTER_TAU_S, &coeffs->profileAccLp,
+                       &state->profileAccState, state->profileAcc);
         const vqf_real_t *detectorAcc = state->profileActive ? state->profileAcc : state->restLastAccLp;
 #else
+        filterVec(acc, 3, params->restFilterTau, Ts, coeffs->restAccLpB, coeffs->restAccLpA,
+                  state->restAccLpState, state->restLastAccLp);
         const vqf_real_t *detectorAcc = state->restLastAccLp;
 #endif
         state->restLastSquaredDeviations[1] = vqf_square(acc[0] - detectorAcc[0])
@@ -1024,7 +1205,12 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
 #ifdef VQF_ADAPTIVE_BIAS
     vqf_bias_policy_features(state, coeffs, accEarth);
 #endif
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    inertial_lp(accEarth, 3, Ts, params->tauAcc, &coeffs->motionLp,
+                state->earth.axis, &state->earth.count, state->lastAccLp);
+#else
     filterVec(accEarth, 3, params->tauAcc, Ts, coeffs->accLpB, coeffs->accLpA, state->accLpState, state->lastAccLp);
+#endif
 
     // transform to 6D earth frame and normalize
     quatRotate(state->accQuat, state->lastAccLp, accEarth);
@@ -1046,13 +1232,14 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
         vqf_real_t biasClip = params->biasClip*(vqf_real_t)(M_PIf/180.0f);
 
         vqf_real_t accGyrQuat[4];
-        vqf_real_t rotation[9];
-        vqf_real_t *R = rotation;
-#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
-        vqf_real_t *biasLp = state->motionBiasEstLastBiasLp;
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+        vqf_real_t rotation[11];
+        vqf_real_t *biasLp = rotation + 9;
 #else
-        vqf_real_t biasLp[2];
+        vqf_real_t rotation[9];
+        vqf_real_t *biasLp = state->motionBiasEstLastBiasLp;
 #endif
+        vqf_real_t *R = rotation;
 
         // get rotation matrix corresponding to accGyrQuat
         getQuat6D(state, accGyrQuat);
@@ -1070,14 +1257,18 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
         biasLp[0] = R[0]*state->bias[0] + R[1]*state->bias[1] + R[2]*state->bias[2];
         biasLp[1] = R[3]*state->bias[0] + R[4]*state->bias[1] + R[5]*state->bias[2];
 
-        // low-pass filter R and R*b_hat
-#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
         // setTauAcc and bias rebasing need the latest filtered rotation even at rest.
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+        inertial_lp(rotation, 11, Ts, params->tauAcc, &coeffs->motionLp,
+                    state->motion.axis, &state->motion.count, state->motion.last);
+        R = state->motion.last;
+        biasLp = R + 9;
+#else
         R = state->motionBiasEstLastR;
-#endif
         filterVec(rotation, 9, params->tauAcc, Ts, coeffs->accLpB, coeffs->accLpA, state->motionBiasEstRLpState, R);
         filterVec(biasLp, 2, params->tauAcc, Ts, coeffs->accLpB, coeffs->accLpA, state->motionBiasEstBiasLpState,
                   biasLp);
+#endif
 
         // set measurement error and covariance for the respective Kalman filter update
         vqf_real_t w[3];
@@ -1088,6 +1279,8 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
         bool restSelected = state->restDetected && params->restBiasEstEnabled;
 #endif
 #ifdef VQF_BOUNDED_OSCILLATION_REST
+        const vqf_real_t turnCorrection = state->profileActive
+            ? profile_turn(&state->turn, Ts, state->profileGyr, rotation + 6) : 0;
         if (!restSelected) {
             state->riskActive = false;
             state->riskAge = 0.0f;
@@ -1102,6 +1295,11 @@ static void updateAcc_internal(vqf_params_t *const params, vqf_state_t *const st
             e[0] = observation[0] - state->bias[0];
             e[1] = observation[1] - state->bias[1];
             e[2] = observation[2] - state->bias[2];
+            if (turnCorrection != 0) {
+                for (int i = 0; i < 3; ++i) {
+                    e[i] += rotation[6+i] * turnCorrection;
+                }
+            }
             vqf_fill_real(w, 3, state->profileActive ? coeffs->profileBiasW : coeffs->biasRestW);
 #else
             e[0] = state->restLastGyrLp[0] - state->bias[0];
@@ -1555,19 +1753,47 @@ void setMagRef(vqf_state_t *const state, vqf_real_t norm, vqf_real_t dip)
     state->magRefDip = dip;
 }
 
+static void reset_motion_filters(vqf_state_t *state)
+{
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    state->motion = (vqf_motion_lp_t){0};
+#else
+    vqf_fill_double(state->motionBiasEstRLpState, 9*2, NaN);
+    vqf_fill_double(state->motionBiasEstBiasLpState, 2*2, NaN);
+    vqf_fill_real(state->motionBiasEstLastR, 9, 0);
+    vqf_fill_real(state->motionBiasEstLastBiasLp, 2, 0);
+#endif
+}
+
 void setMotionBiasEstEnabled(vqf_params_t *const params, vqf_state_t *const state, bool enabled)
 {
     if (params->motionBiasEstEnabled == enabled) {
         return;
     }
     params->motionBiasEstEnabled = enabled;
-    vqf_fill_double(state->motionBiasEstRLpState, 9*2, NaN);
-    // std::fill(state->motionBiasEstRLpState, state->motionBiasEstRLpState + 9*2, NaN);
-    vqf_fill_double(state->motionBiasEstBiasLpState, 2*2, NaN);
-    // std::fill(state->motionBiasEstBiasLpState, state->motionBiasEstBiasLpState + 2*2, NaN);
-#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
-    vqf_fill_real(state->motionBiasEstLastR, 9, 0);
-    vqf_fill_real(state->motionBiasEstLastBiasLp, 2, 0);
+    reset_motion_filters(state);
+}
+
+static void reset_rest_detection(vqf_state_t *state)
+{
+    state->restDetected = false;
+    state->restT = 0.0;
+    vqf_fill_real(state->restLastSquaredDeviations, 2, 0.0);
+    vqf_fill_real(state->restLastGyrLp, 3, 0.0);
+    vqf_fill_real(state->restLastAccLp, 3, 0.0);
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    state->restGyrLpState = (vqf_profile_lp_t){0};
+    state->restAccLpState = (vqf_profile_lp_t){0};
+    state->riskActive = false;
+    state->riskAge = 0.0f;
+    profile_gate_clear(state);
+    vqf_fill_real(state->profileGyr, 3, 0.0f);
+    vqf_fill_real(state->profileAcc, 3, 0.0f);
+    state->profileGyrState = (vqf_profile_lp_t){0};
+    state->profileAccState = (vqf_profile_lp_t){0};
+#else
+    vqf_fill_double(state->restGyrLpState, 3*2, NaN);
+    vqf_fill_double(state->restAccLpState, 3*2, NaN);
 #endif
 }
 
@@ -1577,23 +1803,7 @@ void setRestBiasEstEnabled(vqf_params_t *const params, vqf_state_t *const state,
         return;
     }
     params->restBiasEstEnabled = enabled;
-    state->restDetected = false;
-#ifdef VQF_BOUNDED_OSCILLATION_REST
-    state->riskActive = false;
-    state->riskAge = 0.0f;
-    profile_reset(state);
-#endif
-
-    vqf_fill_real(state->restLastSquaredDeviations, 2, 0.0);
-    state->restT = 0.0;
-    vqf_fill_real(state->restLastGyrLp, 3, 0.0);
-    // std::fill(state->restLastGyrLp, state->restLastGyrLp + 3, 0.0);
-    vqf_fill_double(state->restGyrLpState, 3*2, NaN);
-    // std::fill(state->restGyrLpState, state->restGyrLpState + 3*2, NaN);
-    vqf_fill_real(state->restLastAccLp, 3, 0.0);
-    // std::fill(state->restLastAccLp, state->restLastAccLp + 3, 0.0);
-    vqf_fill_double(state->restAccLpState, 3*2, NaN);
-    // std::fill(state->restAccLpState, state->restAccLpState + 3*2, NaN);
+    reset_rest_detection(state);
 }
 
 void setMagDistRejectionEnabled(vqf_params_t *const params, vqf_state_t *const state, bool enabled)
@@ -1620,6 +1830,12 @@ void setTauAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
         return;
     }
     params->tauAcc = tauAcc;
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    const vqf_profile_coeffs_t next = profile_coeffs(coeffs->accTs, tauAcc);
+    inertial_adapt(state->earth.axis, 3, state->earth.count, state->lastAccLp, &coeffs->motionLp, &next);
+    inertial_adapt(state->motion.axis, 11, state->motion.count, state->motion.last, &coeffs->motionLp, &next);
+    coeffs->motionLp = next;
+#else
     vqf_double_t newB[3];
     vqf_double_t newA[2];
 
@@ -1637,6 +1853,7 @@ void setTauAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
     // std::copy(newB, newB+3, coeffs->accLpB);
     memcpy(coeffs->accLpA, newA, sizeof(coeffs->accLpA));
     // std::copy(newA, newA+2, coeffs->accLpA);
+#endif
 }
 
 void setTauMag(vqf_params_t *const params, vqf_coeffs_t *const coeffs, vqf_real_t tauMag)
@@ -1653,22 +1870,20 @@ void setRestDetectionThresholds(vqf_params_t *const params, vqf_real_t thGyr, vq
 
 void resetState(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs)
 {
-#ifdef VQF_BOUNDED_OSCILLATION_REST
-    state->riskActive = false;
-    state->riskAge = 0.0f;
-    profile_reset(state);
-#endif
     quatSetToIdentity(state->gyrQuat);
     quatSetToIdentity(state->accQuat);
     state->delta = 0.0;
 
-    state->restDetected = false;
+    reset_rest_detection(state);
     state->magDistDetected = true;
 
     vqf_fill_real(state->lastAccLp, 3, 0);
     // std::fill(state->lastAccLp, state->lastAccLp+3, 0);
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    memset(&state->earth, 0, sizeof(state->earth));
+#else
     vqf_fill_double(state->accLpState, 3*2, NaN);
-    // std::fill(state->accLpState, state->accLpState + 3*2, NaN);
+#endif
     state->lastAccCorrAngularRate = 0.0;
 
     state->kMagInit = 1.0;
@@ -1681,26 +1896,7 @@ void resetState(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs
     matrix3SetToScaledIdentity(coeffs->biasP0, state->biasP);
 
 
-    vqf_fill_double(state->motionBiasEstRLpState, 9*2, NaN);
-    // std::fill(state->motionBiasEstRLpState, state->motionBiasEstRLpState + 9*2, NaN);
-    vqf_fill_double(state->motionBiasEstBiasLpState, 2*2, NaN);
-    // std::fill(state->motionBiasEstBiasLpState, state->motionBiasEstBiasLpState + 2*2, NaN);
-#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
-    vqf_fill_real(state->motionBiasEstLastR, 9, 0);
-    vqf_fill_real(state->motionBiasEstLastBiasLp, 2, 0);
-#endif
-
-
-    vqf_fill_real(state->restLastSquaredDeviations, 2, 0.0);
-    state->restT = 0.0;
-    vqf_fill_real(state->restLastGyrLp, 3, 0.0);
-    // std::fill(state->restLastGyrLp, state->restLastGyrLp + 3, 0.0);
-    vqf_fill_double(state->restGyrLpState, 3*2, NaN);
-    // std::fill(state->restGyrLpState, state->restGyrLpState + 3*2, NaN);
-    vqf_fill_real(state->restLastAccLp, 3, 0.0);
-    // std::fill(state->restLastAccLp, state->restLastAccLp + 3, 0.0);
-    vqf_fill_double(state->restAccLpState, 3*2, NaN);
-    // std::fill(state->restAccLpState, state->restAccLpState + 3*2, NaN);
+    reset_motion_filters(state);
 
     state->magRefNorm = 0.0f;
     state->magRefDip = 0.0f;
@@ -1726,7 +1922,11 @@ void setup(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *c
     // assert(coeffs->accTs > 0);
     // assert(coeffs->magTs > 0);
 
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    coeffs->motionLp = profile_coeffs(coeffs->accTs, params->tauAcc);
+#else
     filterCoeffs(params->tauAcc, coeffs->accTs, coeffs->accLpB, coeffs->accLpA);
+#endif
 
     coeffs->kMag = gainFromTau(params->tauMag, coeffs->magTs);
 
@@ -1744,14 +1944,16 @@ void setup(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *c
     vqf_real_t pRest = vqf_square(params->biasSigmaRest*100.0f);
     coeffs->biasRestW = vqf_square(pRest) / coeffs->biasV + pRest;
 
-    filterCoeffs(params->restFilterTau, coeffs->gyrTs, coeffs->restGyrLpB, coeffs->restGyrLpA);
-    filterCoeffs(params->restFilterTau, coeffs->accTs, coeffs->restAccLpB, coeffs->restAccLpA);
-
 #ifdef VQF_BOUNDED_OSCILLATION_REST
-    filterCoeffs(VQF_OSCILLATION_FILTER_TAU_S, coeffs->gyrTs, coeffs->profileGyrB, coeffs->profileGyrA);
-    filterCoeffs(VQF_OSCILLATION_FILTER_TAU_S, coeffs->accTs, coeffs->profileAccB, coeffs->profileAccA);
+    coeffs->restGyrLp = profile_coeffs(coeffs->gyrTs, params->restFilterTau);
+    coeffs->restAccLp = profile_coeffs(coeffs->accTs, params->restFilterTau);
+    coeffs->profileGyrLp = profile_coeffs(coeffs->gyrTs, VQF_OSCILLATION_FILTER_TAU_S);
+    coeffs->profileAccLp = profile_coeffs(coeffs->accTs, VQF_OSCILLATION_FILTER_TAU_S);
     const vqf_real_t profileP = vqf_square(VQF_OSCILLATION_REST_BIAS_SIGMA_DPS*100.0f);
     coeffs->profileBiasW = vqf_square(profileP) / coeffs->biasV + profileP;
+#else
+    filterCoeffs(params->restFilterTau, coeffs->gyrTs, coeffs->restGyrLpB, coeffs->restGyrLpA);
+    filterCoeffs(params->restFilterTau, coeffs->accTs, coeffs->restAccLpB, coeffs->restAccLpA);
 #endif
 
     coeffs->kMagRef = gainFromTau(params->magRefTau, coeffs->magTs);

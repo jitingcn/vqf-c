@@ -74,6 +74,21 @@ int main(int argc, char **argv)
             }
         }
     }
+    /* Sustained reversals followed by a 6-degree yaw turn during bounded rest. */
+    const unsigned hz = 100;
+    float acc[3] = {0, 0, 9.81f};
+    call(INIT, 0, hz, acc, false);
+    for (int i = 0; i < 14500; ++i) {
+        float yaw = i % 100 < 50 ? 0.5f : -0.5f;
+        if (i >= 12500 && i < 13500) {
+            yaw += 0.6f;
+        }
+        float g[3] = {0, 0, yaw * 0.01745329252f};
+        call(GYRO, i, hz, g, false);
+        if (i % 2 == 0) {
+            call(ACCEL, i, hz, acc, false);
+        }
+    }
     opt->check_coverage();
     printf("PASS %u complete snapshots, %zu bytes each\n", count, ref->size);
 }

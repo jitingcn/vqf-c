@@ -11,8 +11,9 @@
 #define VQF_MIXED_PRECISION
 /* VQF_NO_MOTION_BIAS_ESTIMATION is currently unsupported by this fork. */
 
-/* The bounded-oscillation rest feature also enables the early-rest innovation guard. */
+/* Bounded rest includes the early-rest innovation and slow-turn guards. */
 #ifdef VQF_BOUNDED_OSCILLATION_REST
+#define VQF_OSCILLATION_FILTER_TAU_S 12.0f
 #ifndef VQF_OSCILLATION_DWELL_S
 #error "VQF_BOUNDED_OSCILLATION_REST requires VQF_OSCILLATION_DWELL_S"
 #elif VQF_OSCILLATION_DWELL_S <= 0
@@ -33,7 +34,8 @@ extern "C" {
  * By default, all floating-point calculations are performed using `double`. Set the `VQF_SINGLE_PRECISION` define to
  * change ALL types (including Butterworth filter state) to `float` — note this can cause numeric issues at high
  * sample rates due to very small filter coefficients. Set `VQF_MIXED_PRECISION` to use `float` for general
- * computations but `double` for Butterworth filter coefficients and state.
+ * computations but `double` for direct-form Butterworth coefficients and state.
+ * With VQF_BOUNDED_OSCILLATION_REST, the rest and tauAcc filters use compensated integrators in `vqf_real_t`.
  */
 #ifdef VQF_SINGLE_PRECISION
 typedef float vqf_real_t;
@@ -290,6 +292,34 @@ typedef struct vqf_params_s
     vqf_real_t magRejectionFactor;
 } vqf_params_t;
 
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+typedef struct {
+    vqf_real_t level[3], velocity[3], carry[3], velocityCarry[3];
+    int32_t count; /* level holds the startup sum until count becomes -1. */
+} vqf_profile_lp_t;
+
+typedef struct {
+    vqf_real_t g, gain, damping;
+} vqf_profile_coeffs_t;
+
+typedef struct {
+    vqf_real_t level, carry, velocity, velocityCarry;
+} vqf_motion_axis_t;
+
+typedef struct {
+    vqf_motion_axis_t axis[11]; /* R in row order, then the first two components of R*b. */
+    vqf_real_t last[11];
+    int32_t count;
+} vqf_motion_lp_t;
+
+typedef struct {
+    vqf_real_t lp, fast, slow, anchor;
+    vqf_real_t hold, trendAge, quietAge; /* Seconds; trendAge carries the turn direction. */
+    vqf_real_t offset[3]; /* Gyro reference shifts since the first yaw sample. */
+    bool ready, armed;
+} vqf_turn_t;
+#endif
+
 /**
  * @brief Struct containing the filter state of the VQF class.
  *
@@ -334,7 +364,14 @@ typedef struct vqf_state_s {
     /**
      * @brief Internal low-pass filter state for #lastAccLp.
      */
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    struct {
+        vqf_motion_axis_t axis[3];
+        int32_t count;
+    } earth;
+#else
     vqf_double_t accLpState[3*2];
+#endif
     /**
      * @brief Last inclination correction angular rate.
      *
@@ -385,7 +422,9 @@ typedef struct vqf_state_s {
     vqf_real_t biasP;
 #endif
 
-#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    vqf_motion_lp_t motion;
+#elif !defined(VQF_NO_MOTION_BIAS_ESTIMATION)
     /**
      * @brief Internal state of the Butterworth low-pass filter for the rotation matrix coefficients used in motion
      * bias estimation.
@@ -421,7 +460,11 @@ typedef struct vqf_state_s {
     /**
      * @brief Internal low-pass filter state for #restLastGyrLp.
      */
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    vqf_profile_lp_t restGyrLpState;
+#else
     vqf_double_t restGyrLpState[3*2];
+#endif
     /**
      * @brief Last low-pass filtered accelerometer measurement used as the reference for rest detection.
      */
@@ -429,7 +472,11 @@ typedef struct vqf_state_s {
     /**
      * @brief Internal low-pass filter state for #restLastAccLp.
      */
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    vqf_profile_lp_t restAccLpState;
+#else
     vqf_double_t restAccLpState[3*2];
+#endif
 
     /**
      * @brief Last sample timestamps for each sensor in microseconds (monotonic). Zero if unknown.
@@ -488,7 +535,7 @@ typedef struct vqf_state_s {
      * @brief Internal low-pass filter state for the current norm and dip angle.
      */
     vqf_double_t magNormDipLpState[2*2];
-#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
+#if !defined(VQF_BOUNDED_OSCILLATION_REST) && !defined(VQF_NO_MOTION_BIAS_ESTIMATION)
     /**
      * @brief Actual last output of the rotation-matrix low-pass filter, before the rest-bias update replaces R.
      *
@@ -503,7 +550,8 @@ typedef struct vqf_state_s {
 #ifdef VQF_BOUNDED_OSCILLATION_REST
     /* Per-instance sustained-reversal history and early-rest observation age.
      * Both filters run independently of the ordinary rest filters. */
-    vqf_double_t profileGyrState[6], profileAccState[6];
+    vqf_profile_lp_t profileGyrState, profileAccState;
+    vqf_turn_t turn;
     vqf_real_t profileGyr[3], profileAcc[3], profileAngle[3];
     vqf_real_t profileAge, profileSinceFlip, riskAge;
     uint16_t profileFlips[3];
@@ -532,6 +580,7 @@ typedef struct vqf_coeffs_s
      * @brief Sampling time of the magnetometer measurements (in seconds).
      */
     vqf_real_t magTs;
+#ifndef VQF_BOUNDED_OSCILLATION_REST
 
     /**
      * @brief Numerator coefficients of the acceleration low-pass filter.
@@ -545,6 +594,7 @@ typedef struct vqf_coeffs_s
      * The array contains \f$\begin{bmatrix}a_1 & a_2\end{bmatrix}\f$ and \f$a_0=1\f$.
      */
     vqf_double_t accLpA[2];
+#endif
 
     /**
      * @brief Gain of the first-order filter used for heading correction.
@@ -573,6 +623,9 @@ typedef struct vqf_coeffs_s
      * @brief Measurement noise variance for the rest gyroscope bias estimation update.
      */
     vqf_real_t biasRestW;
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    vqf_profile_coeffs_t restGyrLp, restAccLp;
+#else
 
     /**
      * @brief Numerator coefficients of the gyroscope measurement low-pass filter for rest detection.
@@ -590,6 +643,7 @@ typedef struct vqf_coeffs_s
      * @brief Denominator coefficients of the accelerometer measurement low-pass filter for rest detection.
      */
     vqf_double_t restAccLpA[2];
+#endif
 
     /**
      * @brief Gain of the first-order filter used for to update the magnetic field reference and candidate.
@@ -605,7 +659,8 @@ typedef struct vqf_coeffs_s
     vqf_double_t magNormDipLpA[2];
 #ifdef VQF_BOUNDED_OSCILLATION_REST
     /* Bounded-oscillation filter coefficients, derived from the sampling periods. */
-    vqf_double_t profileGyrB[3], profileGyrA[2], profileAccB[3], profileAccA[2];
+    vqf_profile_coeffs_t profileGyrLp, profileAccLp;
+    vqf_profile_coeffs_t motionLp;
     vqf_real_t profileBiasW;
 #endif
 } vqf_coeffs_t;

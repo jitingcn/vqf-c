@@ -45,6 +45,37 @@ int main() {
 }
 ```
 
+## Bounded-oscillation rest detection
+
+Define `VQF_BOUNDED_OSCILLATION_REST` and set `VQF_OSCILLATION_DWELL_S` to
+a positive integer in seconds for both the library and its callers. The gyro
+and accelerometer each run two filters at their own sample rate: the ordinary
+rest filter uses `restFilterTau` and the oscillation filter uses 12 seconds.
+Both use compensated `vqf_real_t` integrators for level and velocity.
+
+The same option applies these integrators to the 14 channels that share
+`tauAcc`: inertial acceleration (3), the rotation matrix (9) and the first
+two components of rotated bias (2). The last 11 update even at rest when
+rest bias estimation is enabled. Toggling motion bias estimation restarts
+their running mean without restarting the acceleration filter. `setTauAcc`
+preserves each bank's startup sums or adapts its running state. Switching
+to bypass (`tauAcc < accTs/2`) drains the two previous delays before passing
+samples through unchanged.
+
+Without this option, ordinary rest and `tauAcc` filters use direct form.
+Compile without fast-math and reinitialize saved state from builds with a
+different filter layout, even if `sizeof(vqf_state_t)` is unchanged.
+
+While the oscillation profile is active, 24 seconds of quiet yaw trend arm
+the slow-turn detector. A sustained trend in one direction for 4 seconds
+holds the gravity-axis component of the rest bias observation at its prior
+reference. The other two components continue to track bias. The hold ends
+after 5 seconds near the reference, after 90 seconds, or on profile exit.
+Very slow turns can still look like bias drift.
+
+The exact switches below apply to the original arithmetic paths. They do
+not make the compensated filters bit-identical to direct-form filters.
+
 ## Optional exact arithmetic for mixed precision
 
 On targets that emulate double precision, three switches can reduce the cost of
@@ -82,8 +113,10 @@ worst-case latency on your target, especially when enabling the inverse.
 
 Run `tests/exact/run.sh` with a C11 compiler and a POSIX dynamic loader.
 It compares full state and outputs after each operation, tests each switch
-combination, then stresses the arithmetic directly. Set `CC` and `CFLAGS`
-to select a compiler and optimization level.
+combination and stresses the arithmetic directly. The bounded build also
+checks the 14 channels against direct-form outputs across `tauAcc` changes
+and bypass transitions. Set `CC` and `CFLAGS` to select a compiler and
+optimization level.
 
 The [Lean proof](tests/exact/lean/Exact.lean) models the significand arithmetic,
 the division guard, and equality of state traces for a shared deterministic
